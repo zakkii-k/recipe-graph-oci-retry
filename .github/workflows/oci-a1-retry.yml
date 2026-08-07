@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   schedule:
     # GitHub Actions schedules have a five-minute minimum. Each run performs
-    # several attempts locally so capacity is retried roughly every 90 seconds.
+    # one launch request and exits; OCI errors are retried by the next run.
     - cron: "*/5 * * * *"
 
 permissions:
@@ -84,13 +84,9 @@ jobs:
               exit 0
             fi
             if grep -Eiq "too many requests|rate.?limit|throttl|http[^0-9]*429" "$RUNNER_TEMP/oci-launch.log"; then
-              echo "OCI rate limit detected; waiting five minutes before the next attempt."
-              sleep 300
+              echo "OCI rate limit detected; the next scheduled run will retry."
             elif grep -Eiq "out of host capacity|out of capacity" "$RUNNER_TEMP/oci-launch.log"; then
-              if [[ "$attempt" -lt 3 ]]; then
-                echo "A1 capacity is unavailable; retrying in 90 seconds."
-                sleep 90
-              fi
+              echo "A1 capacity is unavailable; the next scheduled run will retry."
             else
               echo "::error::OCI launch failed for a reason other than capacity or rate limiting."
               exit "$status"
