@@ -1,11 +1,11 @@
-﻿name: Retry OCI A1 instance launch
+name: Retry OCI A1 instance launch
 
 on:
   workflow_dispatch:
   schedule:
-    # GitHub Actions schedules have a five-minute minimum. Each run performs
-    # one launch request and exits; OCI errors are retried by the next run.
-    - cron: "*/5 * * * *"
+    # GitHub's scheduler can be delayed significantly. Start away from the
+    # top of the hour, then keep a runner alive for four-minute retries.
+    - cron: "17 * * * *"
 
 permissions:
   contents: read
@@ -17,7 +17,7 @@ concurrency:
 jobs:
   launch:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 70
     env:
       OCI_CLI_REGION: ${{ secrets.OCI_CLI_REGION }}
       OCI_CLI_USER: ${{ secrets.OCI_CLI_USER }}
@@ -67,13 +67,13 @@ jobs:
             exit 1
           fi
           echo "Using the latest compatible Ubuntu aarch64 image."
-          for attempt in 1; do
+          for attempt in $(seq 1 15); do
             instances="$(oci compute instance list --compartment-id "$OCI_COMPARTMENT_ID" --all --output json)"
             if jq -e --arg name "$OCI_INSTANCE_NAME" '.data[] | select(."display-name" == $name) | select(."lifecycle-state" | IN("PROVISIONING", "RUNNING", "STARTING", "STOPPED", "STOPPING", "UPDATING", "MOVING"))' <<<"$instances" >/dev/null; then
               echo "An instance named $OCI_INSTANCE_NAME already exists; no duplicate launch."
               exit 0
             fi
-            echo "Launch attempt $attempt/1"
+            echo "Launch attempt $attempt/15"
             set +e
             oci compute instance launch               --compartment-id "$OCI_COMPARTMENT_ID"               --availability-domain "$OCI_AVAILABILITY_DOMAIN"               --shape "VM.Standard.A1.Flex"               --shape-config '{"ocpus":1,"memoryInGBs":6}'               --subnet-id "$OCI_SUBNET_ID"               --image-id "$OCI_IMAGE_ID"               --ssh-authorized-keys-file "$RUNNER_TEMP/recipe-graph.pub"               --assign-public-ip true               --display-name "$OCI_INSTANCE_NAME"               --boot-volume-size-in-gbs 50               --max-retries 2 > "$RUNNER_TEMP/oci-launch.log" 2>&1
             status=$?
@@ -84,9 +84,15 @@ jobs:
               exit 0
             fi
             if grep -Eiq "too many requests|rate.?limit|throttl|http[^0-9]*429" "$RUNNER_TEMP/oci-launch.log"; then
-              echo "OCI rate limit detected; the next scheduled run will retry."
+              if [[ "$attempt" -lt 15 ]]; then
+                echo "OCI rate limit detected; waiting eight minutes."
+                sleep 480
+              fi
             elif grep -Eiq "out of host capacity|out of capacity" "$RUNNER_TEMP/oci-launch.log"; then
-              echo "A1 capacity is unavailable; the next scheduled run will retry."
+              if [[ "$attempt" -lt 15 ]]; then
+                echo "A1 capacity is unavailable; retrying in four minutes."
+                sleep 240
+              fi
             else
               echo "::error::OCI launch failed for a reason other than capacity or rate limiting."
               exit "$status"
